@@ -94,10 +94,10 @@ def night_label(t):
 
 
 def _propagate_samples(sat, indexed_times, location, fov_radius, in_beam_only):
-    """Shared inner loop for propagate_in_beam()/propagate_in_beam_daily_tle():
-    propagate one already-built Satrec across (idx, t1) pairs, yielding
-    samples inside the beam (or every sample, if in_beam_only is False).
-    See propagate_in_beam()'s docstring for the yielded tuple shape.
+    """Inner loop for propagate_in_beam(): propagate one already-built
+    Satrec across (idx, t1) pairs, yielding samples inside the beam (or
+    every sample, if in_beam_only is False). See propagate_in_beam()'s
+    docstring for the yielded tuple shape.
     """
     for idx, t1 in indexed_times:
         # Propagate the TLE to time t1: returns position/velocity in the
@@ -144,60 +144,21 @@ def propagate_in_beam(name, tle_line1, tle_line2, times, location, fov_radius,
     - idx is the position of t1 in the original `times` sequence
     - itrs/altaz are the corresponding coordinate frame objects
     - zen_sep is the angular distance from zenith
+
+    Nothing in this repo calls it any more. It runs one astropy transform
+    per timestamp (~25 ms each). For many satellites or times,
+    find_fov_passes.in_beam_samples() and
+    satellite_positions.satellite_altaz() are vectorized and thousands of
+    times faster. They also go from geocentric to topocentric ITRS by
+    subtracting the site's position, rather than detouring through CIRS as
+    the geocentric ITRS -> AltAz transform here does. That detour
+    misplaces the satellite by a few hundred metres (it applies annual
+    aberration, ~1e-4 rad, about the geocentre), i.e. by up to ~4 arcmin
+    for a LEO satellite near zenith; their positions agree with skyfield's
+    to ~2 arcsec.
     """
     sat = Satrec.twoline2rv(tle_line1, tle_line2)
     yield from _propagate_samples(sat, enumerate(times), location, fov_radius, in_beam_only)
-
-
-def propagate_in_beam_daily_tle(name, tle_by_date, times, location, fov_radius,
-                                 in_beam_only=True):
-    """Like propagate_in_beam(), but resolves a different TLE per night
-    instead of one fixed TLE for the whole `times` range.
-
-    tle_by_date: {date_str: (tle_line1, tle_line2)} for this ONE satellite -
-    one entry per day a daily-TLE directory (see
-    fetch_constellation_tles.py --season) had data for it; may be sparse
-    (e.g. missing before the satellite was catalogued).
-
-    Each timestamp in `times` is grouped by the night it belongs to (via
-    night_label(), so a night never gets split across two TLEs just
-    because it straddles UTC midnight), and each night's group is
-    propagated with that night's own closest-available TLE - falling back
-    to the nearest date actually present in tle_by_date if that exact
-    night isn't there. This is what keeps propagation accurate deep into
-    an 8-month season instead of drifting away from one fixed epoch.
-
-    Yields the same (idx, t1, itrs, altaz, zen_sep) tuples as
-    propagate_in_beam(), grouped/ordered by night (chronologically) rather
-    than by original index - neither find_fov_passes.py's nor
-    beam_vs_starlink.py's work_func_sat depend on strict original-index
-    order, only on getting every (idx, ...) tuple eventually.
-    """
-    if not tle_by_date:
-        return  # no TLE data at all for this satellite in the given directory
-
-    by_night = {}
-    for idx, t1 in enumerate(times):
-        by_night.setdefault(night_label(t1), []).append((idx, t1))
-
-    available_dates = sorted(tle_by_date)
-    sat_cache = {}  # resolved date_str -> Satrec, built lazily
-    for night in sorted(by_night):
-        if night in tle_by_date:
-            resolved_date = night
-        else:
-            night_jd = Time(night, scale="utc").jd
-            resolved_date = min(
-                available_dates,
-                key=lambda d: abs(Time(d, scale="utc").jd - night_jd),
-            )
-        if resolved_date not in sat_cache:
-            tle_line1, tle_line2 = tle_by_date[resolved_date]
-            sat_cache[resolved_date] = Satrec.twoline2rv(tle_line1, tle_line2)
-
-        yield from _propagate_samples(
-            sat_cache[resolved_date], by_night[night], location, fov_radius, in_beam_only
-        )
 
 
 def satellites_in_window(passes_dir, start_iso, end_iso):
@@ -239,10 +200,9 @@ def in_beam_mask(uv, location, fov_radius):
     find_fov_passes.py output directory, by transforming the phase
     center's own stored apparent position back to AltAz at each time and
     comparing the zenith separation to `fov_radius`. For an "ephem" phase
-    center built by phasing to a satellite with propagate_in_beam() (e.g.
-    via phase_data/phase_to_satellites.py), this recovers the same zenith
-    separation this module's own propagate_in_beam() would have computed,
-    since that ephemeris keeps only the satellite's topocentric
+    center built by phase_data/phase_to_satellites.py, this recovers the
+    zenith separation satellite_positions.satellite_altaz() computed for
+    it, since that ephemeris keeps only the satellite's topocentric
     *direction* (no distance) - exactly what's being inverted here.
 
     Handles a `uv` whose blts are split across more than one phase center

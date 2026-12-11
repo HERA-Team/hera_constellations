@@ -79,7 +79,11 @@ shared group storage so that nobody repeats it):
   or (`--season` only) a directory of daily TLE files, in which case each
   night uses that night's own TLEs. Produces one `<SATELLITE_NAME>_results.csv`
   per satellite plus a `Running_details.txt` with run parameters and
-  resource usage.
+  resource usage. The same search can be run from a notebook without
+  writing files, as `find_fov_passes.find_fov_passes(tles, t0, t_end,
+  time_delta)`, which returns each satellite's in-beam times, alt, az and
+  zenith separation (see the module docstring). Propagation is vectorized
+  over satellites and times through `satellite_positions.satellite_altaz()`.
 - **`find_busy.py`** reads `find_fov_passes.py`'s `*_results.csv` output
   and reports either the busiest/quietest calendar date across the
   observation window (`day` mode) or the busiest/quietest time-of-day across
@@ -136,7 +140,10 @@ same, with three differences:
 3. The trajectory plot covers that whole night, dusk to dawn.
 
 A season run reads and propagates far more data than a single night, so
-it takes much longer. For Orbcomm in 2022, expect a couple hours.
+it takes longer. Finding the FOV crossings (step 2) takes about a minute
+and a half per 500 satellites over a whole season. Step 4 propagates the
+whole busiest night at 1 s cadence in about a minute for 3000 satellites,
+then spends a few minutes drawing the beam outline once per second.
 
 ### Optional flags
 

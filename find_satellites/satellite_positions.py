@@ -2,8 +2,8 @@
 satellite_positions.py
 
 Alt/az of every satellite in a set of TLEs, at any Julian Date(s), as plain
-importable functions for a notebook or another module (unlike
-find_fov_passes.py, which parses command-line arguments at import time):
+importable functions for a notebook or another module (for just the
+samples inside HERA's beam, see find_fov_passes.find_fov_passes()):
 
     import sys
     sys.path.insert(0, "<path to hera_constellations>/find_satellites")
@@ -48,7 +48,7 @@ def _daily_tle_file(directory, night):
     """The <YYYY-MM-DD>_<constellation>_tles.txt file in `directory` for
     `night` (a 'YYYY-MM-DD' string), or for the nearest date present if
     that night's file is missing, the same fallback as
-    utils.propagate_in_beam_daily_tle().
+    find_fov_passes.in_beam_samples() uses for daily TLEs.
     """
     by_date = {}
     for path in Path(directory).glob("*_tles.txt"):

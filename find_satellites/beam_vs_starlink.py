@@ -42,17 +42,13 @@ night-time position of every satellite instead.
 """
 
 import argparse
-from functools import partial
 from pathlib import Path
 
 import numpy as np
 
 from astropy import units
 from astropy.time import Time
-from astropy.coordinates import GCRS, SkyCoord
-
-from tqdm import tqdm
-from multiprocessing import Pool, RLock
+from astropy.coordinates import GCRS, SkyCoord, offset_by
 
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
@@ -60,9 +56,8 @@ from matplotlib import colors
 from matplotlib.cm     import ScalarMappable
 
 from parameters import hera_location, fov_angular_radius, position_angles
-from utils import (
-    read_tle_file, make_time_grid, filter_to_night, propagate_in_beam,
-)
+from utils import read_tle_file, make_time_grid, filter_to_night
+from find_fov_passes import in_beam_samples
 
 # Built-in fallback window, used only if --start/--end aren't given:
 # 23:50-23:59 UTC (01:50-01:59 local at HERA, so always night-time) on
@@ -142,7 +137,7 @@ def parse_args():
     )
     parser.add_argument(
         "--no-progress", action="store_true",
-        help="Disable the tqdm progress bar over satellites.",
+        help="Disable the tqdm progress bar over time chunks.",
     )
     parser.add_argument(
         "--all-positions", action="store_true",
@@ -152,63 +147,68 @@ def parse_args():
     return parser.parse_args()
 
 
-#  Worker Function
-def work_func_sat(sat_data, night_ts, in_beam_only=True):
-    """Propagate one satellite and return the data of interest.
+def sky_tracks(sats, times, all_positions=False, location=hera_location,
+               fov_radius=fov_angular_radius, progress=False):
+    """Each satellite's positions at `times`, as RA/Dec for plotting.
 
-    Run in its own process per satellite - sat_data is the (name, tle1, 
-    tle2) tuple for that satellite. 
-    
-    Thin wrapper around utils.propagate_in_beam(), which converts each 
-    returned sample to RA/Dec (GCRS, not ICRS) and geodetic position.
+    sats: list of (name, line1, line2), e.g. from utils.read_tle_file().
+    times: 1-D astropy Time.
+    all_positions: if False (default), keep only the samples inside
+        `fov_radius` of `location`'s zenith; if True, every sample where
+        SGP4 succeeded (--all-positions).
 
-    in_beam_only: passed straight through to propagate_in_beam() - True
-    (default) yields only in-beam samples, False yields every night-time
-    sample regardless of beam membership (--all-positions mode). 
+    Returns a list with one (name, ra, dec, idx, beam_entry, beam_exit)
+    per satellite: ra/dec in deg, GCRS, from the alt/az *direction* only
+    (no distance); idx, each sample's position in `times` (e.g. for
+    date_nums[idx]); beam_entry/beam_exit, the first and last in-beam
+    Times (None if never in the beam), regardless of all_positions.
 
+    Propagation is vectorized over satellites and times, through
+    find_fov_passes.in_beam_samples() and satellite_positions.satellite_altaz().
     """
-    name, tle1, tle2 = sat_data
-    satellite_name = name.strip()
-    times = night_ts['time']
+    fov_deg = units.Quantity(fov_radius, units.deg).to_value(units.deg)
+    # A 180 deg "beam" keeps every sample: zensep <= 180 wherever SGP4 succeeded.
+    radius = 180 * units.deg if all_positions else fov_radius
+    samples = in_beam_samples(sats, times, location=location, fov_radius=radius,
+                              progress=progress)
 
-    heights, latitudes, longitudes = [], [], []
-    x, y, z = [], [], []
-    ra, dec = [], []
-    idx = []  # position of each hit in the original `times`, for date_nums[idx] later
-    beam_entry, beam_exit = None, None
+    # One AltAz -> GCRS transform for every sample of every satellite.
+    idx = np.concatenate([s.idx for s in samples.values()] + [np.zeros(0, dtype=int)])
+    ra = dec = np.zeros(0)
+    if len(idx):
+        t = times[idx]
+        alt = np.concatenate([s.alt for s in samples.values()])
+        az = np.concatenate([s.az for s in samples.values()])
+        sky = SkyCoord(alt=alt * units.deg, az=az * units.deg, frame='altaz',
+                       location=location, obstime=t).transform_to(GCRS(obstime=t))
+        ra, dec = sky.ra.deg, sky.dec.deg
+    splits = np.cumsum([len(s.idx) for s in samples.values()])[:-1]
 
-    for sample_idx, t1, itrs, altaz, zen_sep in propagate_in_beam(
-        satellite_name, tle1, tle2, times, hera_location, fov_angular_radius,
-        in_beam_only=in_beam_only,
-    ):
-        if zen_sep <= fov_angular_radius:
-            if beam_entry is None:
-                beam_entry = t1
-            beam_exit = t1
+    results = []
+    for (name, s), ra_s, dec_s in zip(samples.items(), np.split(ra, splits),
+                                      np.split(dec, splits)):
+        in_fov = s.idx[s.zensep <= fov_deg]
+        beam_entry = times[in_fov[0]] if len(in_fov) else None
+        beam_exit = times[in_fov[-1]] if len(in_fov) else None
+        results.append((name, ra_s, dec_s, s.idx, beam_entry, beam_exit))
+    return results
 
-        # In-beam: convert to RA/Dec for plotting on the sky. Use only the
-        # alt/az *direction* (no distance) before transforming to GCRS.
-        altaz_dir = SkyCoord(alt=altaz.alt, az=altaz.az, frame='altaz',
-                              location=hera_location, obstime=t1)
-        sky = altaz_dir.transform_to(GCRS(obstime=t1))
-        loc = itrs.earth_location
 
-        heights.append(loc.height.to(units.km).value)
-        latitudes.append(loc.lat.deg)
-        longitudes.append(loc.lon.deg)
-        x.append(loc.x.to(units.km).value)
-        y.append(loc.y.to(units.km).value)
-        z.append(loc.z.to(units.km).value)
-        ra.append(sky.ra.deg)
-        dec.append(sky.dec.deg)
-        idx.append(sample_idx)
+def fov_outline(times, location=hera_location, fov_radius=fov_angular_radius,
+                angles=position_angles):
+    """The beam's centre (zenith) and circular edge at each of `times`, in
+    the same GCRS RA/Dec as sky_tracks().
 
-    # idx (positions in the original `times`) is returned alongside the
-    # other arrays so the caller can pick out the matching timestamps
-    # (e.g. date_nums[idx]) for plotting.
-    return (satellite_name, np.array(latitudes), np.array(longitudes),
-            np.array(ra), np.array(dec), np.array(idx, dtype=int),
-            beam_entry, beam_exit)
+    Returns centre_ra (Ntimes,), ring_ra and ring_dec (Ntimes, len(angles)),
+    all in deg.
+    """
+    zenith = SkyCoord(alt=np.full(len(times), 90.0) * units.deg,
+                      az=np.zeros(len(times)) * units.deg, frame='altaz',
+                      location=location, obstime=times)
+    centre = zenith.transform_to(GCRS(obstime=times))
+    ring_ra, ring_dec = offset_by(lon=centre.ra[:, None], lat=centre.dec[:, None],
+                                  posang=angles[None, :], distance=fov_radius)
+    return centre.ra.deg, ring_ra.deg, ring_dec.deg
 
 
 if __name__ == "__main__":
@@ -250,27 +250,19 @@ if __name__ == "__main__":
         sats = sats[:args.limit]
     print(f"Number of satellites: {len(sats)}")
 
-    tqdm.set_lock(RLock())
-    with Pool(4, initializer=tqdm.set_lock, initargs=(tqdm.get_lock(),)) as pool:
-        results = list(tqdm(
-            pool.imap_unordered(
-                partial(work_func_sat, night_ts=night_ts,
-                        in_beam_only=not args.all_positions),
-                sats,
-            ),
-            total=len(sats), desc="Satellites", disable=args.no_progress,
-        ))
+    results = sky_tracks(sats, night_ts['time'], all_positions=args.all_positions,
+                         progress=not args.no_progress)
 
     # --- FOV entry/exit times -------------------------------------------
     # For each satellite, the UTC timestamp it first entered the beam and
     # its last in-beam sample before leaving, from beam_entry/beam_exit
-    # computed in work_func_sat (regardless of --all-positions).
+    # computed in sky_tracks (regardless of --all-positions).
     fov_times_path = Path(args.outfile).with_name(Path(args.outfile).stem + "_fov_times.txt")
     with open(fov_times_path, "w", encoding="utf-8") as f:
         f.write(f"FOV entry/exit times, {t0.iso} to {t_end.iso}\n")
         f.write("=" * 60 + "\n\n")
         f.write(f"{'Satellite':<20}{'First in FOV (UTC)':<27}{'Last in FOV (UTC)':<27}\n")
-        for satname, _, _, _, _, _, beam_entry, beam_exit in sorted(
+        for satname, _, _, _, beam_entry, beam_exit in sorted(
             results, key=lambda r: r[0]
         ):
             if beam_entry is None:
@@ -281,41 +273,28 @@ if __name__ == "__main__":
 
     # Build FoV outline (zenith radius 5 deg) for each time stamp.
     # Centre = HERA's zenith, transformed AltAz -> GCRS the same way satellite
-    # positions are.
-    fov_ra, fov_dec = [], []
-    centre_ra_wrapped = []
-    for t in night_ts['time']:
-        zenith = SkyCoord(
-            alt=90*units.deg, az=0*units.deg, frame='altaz',
-            location=hera_location, obstime=t
-        )
-        centre = zenith.transform_to(GCRS(obstime=t))
-        ring = centre.directional_offset_by(position_angles, fov_angular_radius)
-        centre_ra_wrapped.append(centre.ra.deg)
-        fov_ra.append(ring.ra.deg)  # still wrapped into [0,360) here - fixed below
-        fov_dec.append(ring.dec.deg)
+    # positions are. fov_ra is still wrapped into [0,360) here - fixed below.
+    centre_ra_wrapped, fov_ra, fov_dec = fov_outline(night_ts['time'])
 
     # Make RA continuous
-    centre_ra_wrapped = np.array(centre_ra_wrapped)
     centre_ra_unwrapped = np.degrees(np.unwrap(np.radians(centre_ra_wrapped)))
-    for i in range(len(fov_ra)):
-        offset = ((fov_ra[i] - centre_ra_wrapped[i] + 180) % 360) - 180
-        fov_ra[i] = centre_ra_unwrapped[i] + offset
+    fov_ra = centre_ra_unwrapped[:, None] + (
+        ((fov_ra - centre_ra_wrapped[:, None] + 180) % 360) - 180)
 
     # Satellite RA gets the same treatment, keyed by each point's `idx`.
     results = [
-        (satname, lat, lon,
+        (satname,
          centre_ra_unwrapped[idx] + (((ra_arr - centre_ra_wrapped[idx] + 180) % 360) - 180),
          dec_arr, idx, beam_entry, beam_exit)
-        for satname, lat, lon, ra_arr, dec_arr, idx, beam_entry, beam_exit in results
+        for satname, ra_arr, dec_arr, idx, beam_entry, beam_exit in results
     ]
 
     # Night filtering can produce disjoint time blocks (e.g. an early-morning
     # block and a separate evening block), so the FoV drift isn't one
     # contiguous arc - take min/max over all points, not just the first/last
     # timestamp's ring.
-    all_fov_ra  = np.concatenate(fov_ra)
-    all_fov_dec = np.concatenate(fov_dec)
+    all_fov_ra  = fov_ra.ravel()
+    all_fov_dec = fov_dec.ravel()
     ra_min, ra_max   = all_fov_ra.min(),  all_fov_ra.max()
     dec_min, dec_max = all_fov_dec.min(), all_fov_dec.max()
 
@@ -345,7 +324,7 @@ if __name__ == "__main__":
         )
 
     # satellite tracks. Colour by each point's own timestamp.
-    for satname, lat, lon, ra_arr, dec_arr, idx, _, _ in results:
+    for satname, ra_arr, dec_arr, idx, _, _ in results:
         ax.scatter(ra_arr, dec_arr,
                    c=date_nums[idx], marker='o', zorder=10,
                    cmap=cmap, norm=norm, s=25, edgecolors='black', linewidths=0.5,
@@ -366,7 +345,7 @@ if __name__ == "__main__":
     # Report which satellites actually show up in the cropped view.
     xlim, ylim = ax.get_xlim(), ax.get_ylim()
     print(f"Satellites with a track visible in this plot:")
-    for satname, lat, lon, ra_arr, dec_arr, idx, _, _ in results:
+    for satname, ra_arr, dec_arr, idx, _, _ in results:
         if len(ra_arr) == 0:
             continue
         visible = ((ra_arr >= xlim[0]) & (ra_arr <= xlim[1]) &

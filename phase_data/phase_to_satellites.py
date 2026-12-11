@@ -20,9 +20,11 @@ You supply the source's ICRS RA/Dec at a handful of times and pyuvdata
 interpolates the apparent position to every timestamp being phased.
 
 This module builds those RA/Dec(t) ephemerides from the same TLEs
-run_pipeline.py already fetched and re-propagates them with SGP4 at the 
-UVData file's own timestamps, via find_satellites/utils.py's
-propagate_in_beam().
+run_pipeline.py already used and re-propagates them with SGP4 at the
+UVData file's own timestamps, via find_satellites/satellite_positions.py's
+satellite_altaz(). (utils.propagate_in_beam(), which this used before,
+detours through CIRS and puts a LEO satellite near zenith up to ~4 arcmin
+from its true direction.)
 
 Far-field vs near-field phasing
 --------------------------------
@@ -68,7 +70,7 @@ if str(FIND_SATELLITES_DIR) not in sys.path:
     sys.path.insert(0, str(FIND_SATELLITES_DIR))
 
 from parameters import hera_location, fov_angular_radius  # noqa: E402
-from utils import propagate_in_beam  # noqa: E402
+from satellite_positions import satellite_altaz  # noqa: E402
 
 
 def satellites_in_time_range(fov_dir, t_start, t_end):
@@ -123,53 +125,49 @@ def satellite_ephemeris(tle_line1, tle_line2, times, location=hera_location,
         'alt','az','zensep' - topocentric position at each sample (Quantity, deg),
                    as in find_fov_passes.py's own output columns
 
-    Thin wrapper around find_satellites/utils.py's propagate_in_beam() -
-    the same SGP4 -> TEME -> ITRS -> AltAz propagation find_fov_passes.py
-    used to generate the CSVs in the first place - plus an AltAz -> ICRS
-    transform, since pyuvdata's phase_frame="icrs" (the default) expects
-    RA/Dec in that frame.
+    Alt/az come from find_satellites/satellite_positions.py's
+    satellite_altaz() - the same SGP4 -> TEME -> ITRS -> AltAz route
+    find_fov_passes.py used to generate the CSVs in the first place, run
+    on all of `times` at once - followed by an AltAz -> ICRS transform,
+    since pyuvdata's phase_frame="icrs" (the default) expects RA/Dec in
+    that frame. Samples where SGP4 fails (e.g. after a satellite decays)
+    are left out, even with in_beam_only=False.
     """
-    idxs, out_times = [], []
-    ras, decs, alts, azs, zenseps = [], [], [], [], []
-    for idx, t1, _itrs, altaz, zensep in propagate_in_beam(
-        "", tle_line1, tle_line2, times, location, fov_radius,
-        in_beam_only=in_beam_only,
-    ):
-        # Deliberately drop the satellite's true (few-hundred-to-2000 km)
-        # range here, keeping only its alt/az *direction* - i.e. treat it
-        # as an infinite-distance celestial source, since:
-        #   1. Far-field array phasing itself assumes a source at infinity,
-        #      keeping the AltAz frame's real `altaz.distance` here would
-        #      make astropy apply diurnal parallax appropriate to Earth's
-        #      radius (~6371 km), which is large compared to the
-        #      satellite's actual range and wildly overcorrects: the RA/Dec
-        #      it produces barely moves at all across a pass, even though
-        #      the true topocentric alt/az sweeps by degrees per second.
-        #   2. pyuvdata's own apparent-coordinate pipeline for cat_type=
-        #      "ephem" does not apply a distance/parallax correction. 
-        direction = AltAz(
-            alt=altaz.alt, az=altaz.az, obstime=t1, location=location
-        )
-        icrs = direction.transform_to(ICRS())
-        idxs.append(idx)
-        out_times.append(t1)
-        ras.append(icrs.ra.to_value(units.deg))
-        decs.append(icrs.dec.to_value(units.deg))
-        alts.append(altaz.alt.to_value(units.deg))
-        azs.append(altaz.az.to_value(units.deg))
-        zenseps.append(zensep.to_value(units.deg))
-
-    if not out_times:
+    times = times.reshape(-1)
+    pos = satellite_altaz([("", tle_line1, tle_line2)], times, location=location)
+    alt, az = pos.alt[0], pos.az[0]
+    zensep = 90.0 - alt
+    fov_deg = units.Quantity(fov_radius, units.deg).to_value(units.deg)
+    with np.errstate(invalid="ignore"):  # NaN where SGP4 failed
+        keep = np.isfinite(alt) & ((zensep <= fov_deg) | (not in_beam_only))
+    idx = np.flatnonzero(keep)
+    if len(idx) == 0:
         return None
 
+    # Deliberately drop the satellite's true (few-hundred-to-2000 km)
+    # range here, keeping only its alt/az *direction* - i.e. treat it
+    # as an infinite-distance celestial source, since:
+    #   1. Far-field array phasing itself assumes a source at infinity,
+    #      keeping the AltAz frame's real distance here would make
+    #      astropy apply diurnal parallax appropriate to Earth's radius
+    #      (~6371 km), which is large compared to the satellite's actual
+    #      range and wildly overcorrects: the RA/Dec it produces barely
+    #      moves at all across a pass, even though the true topocentric
+    #      alt/az sweeps by degrees per second.
+    #   2. pyuvdata's own apparent-coordinate pipeline for cat_type=
+    #      "ephem" does not apply a distance/parallax correction.
+    direction = AltAz(alt=alt[idx] * units.deg, az=az[idx] * units.deg,
+                      obstime=times[idx], location=location)
+    icrs = direction.transform_to(ICRS())
+
     return {
-        "idx": np.array(idxs, dtype=int),
-        "time": Time(out_times),
-        "ra": np.array(ras) * units.deg,
-        "dec": np.array(decs) * units.deg,
-        "alt": np.array(alts) * units.deg,
-        "az": np.array(azs) * units.deg,
-        "zensep": np.array(zenseps) * units.deg,
+        "idx": idx,
+        "time": times[idx],
+        "ra": icrs.ra.deg * units.deg,
+        "dec": icrs.dec.deg * units.deg,
+        "alt": alt[idx] * units.deg,
+        "az": az[idx] * units.deg,
+        "zensep": zensep[idx] * units.deg,
     }
 
 

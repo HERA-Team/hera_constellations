@@ -52,7 +52,7 @@ def parse_args():
 def read_sat_passes():
     """Read every "*_results.csv" file into satellite_name -> list of passes.
 
-    Each results file (written by find_fov_passes.py::work_func_sat)
+    Each results file (written by find_fov_passes.py)
     has a few '#'-prefixed metadata comment lines, a CSV header row, then one
     row per FOV crossing: timestamp,alt_deg,az_deg,zensep_deg.
 
