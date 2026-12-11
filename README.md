@@ -18,8 +18,9 @@ The repo has two main parts, which you run in order:
 For a given constellation and a given night (or a whole observing season),
 this package:
 
-- fetches archival TLEs (orbital elements) for every satellite in the
-  constellation from [Space-Track.org](https://www.space-track.org);
+- reads archival TLEs (orbital elements) for every satellite in the
+  constellation from a local archive, built once from
+  [Space-Track.org](https://www.space-track.org)'s yearly bulk TLE files;
 - propagates each satellite with SGP4 across night-time hours at HERA and
   records every timestamp at which it is inside the field of view. The field
   of view is approximated as a disk of radius 5° centred on zenith;
@@ -38,7 +39,7 @@ python run_pipeline.py --day 2022-11-13 --constellation Starlink
 Outputs are written to `find_satellites/Pipeline_runs/<constellation>_<date>/`.
 The per-satellite FOV-crossing tables in its `fov_passes/` subfolder are what
 `phase_data/` reads. See [`find_satellites/README.md`](find_satellites/README.md)
-for setup (including Space-Track credentials), the individual scripts, and
+for setup (including building the TLE archive), the individual scripts, and
 all options.
 
 ## `phase_data/`: phasing HERA visibilities to satellites
@@ -84,8 +85,9 @@ so keep the two folders side by side.
 ## Requirements
 
 - `find_satellites/`: `pip install -r find_satellites/requirements.txt`
-  (astropy, matplotlib, numpy, psutil, sgp4, tqdm), plus a free Space-Track
-  account to fetch TLEs.
+  (astropy, matplotlib, numpy, psutil, sgp4, tqdm), plus a local TLE
+  archive built from Space-Track's yearly bulk TLE files (see
+  [`find_satellites/README.md`](find_satellites/README.md)).
 - `phase_data/`: the packages above plus [pyuvdata](https://pyuvdata.readthedocs.io).
 
 ## Other files

@@ -11,26 +11,63 @@ during that window.
 pip install -r requirements.txt
 ```
 
-Fetching TLEs (`fetch_constellation_tles.py`) also requires a free
-[space-Track.org](https://www.space-track.org/auth/createAccount) account.
-Set credentials as environment variables before running (recommended, keeps
-them out of shell history):
+### TLEs come from a local archive, never from Space-Track's API
 
-```bash
-export SPACETRACK_USER='you@example.com'
-export SPACETRACK_PASS='...'
-```
+Every script reads TLEs from a local archive, built once from
+[Space-Track](https://www.space-track.org)'s yearly bulk TLE files. Don't
+write code that queries Space-Track's `gp_history` class: their
+[API use guidelines](https://www.space-track.org/documentation) allow each
+object's history to be downloaded only once, and accounts that download it
+again get suspended. Earlier versions of `fetch_constellation_tles.py` did
+exactly that.
 
-If unset, you'll be prompted for them interactively instead.
+To build the archive (once per year of data and constellation, ideally on
+shared group storage so that nobody repeats it):
+
+1. Get the yearly bundle(s). On NRAO, every bundle through 2025 is already
+   in `/lustre/aoc/projects/hera/satellite_TLEs`, with checksums and a
+   README on where they came from; use those, and add new years there.
+   Elsewhere, download them by hand. On
+   <https://www.space-track.org/documentation>, under API Use Guidelines >
+   API Throttling, the `GP_HISTORY` row of the table links to "our cloud
+   storage site", a public Sync.com folder (no login needed). It holds one
+   zip per calendar year, `tle2005.txt.zip` ... `tle2025.txt.zip`, with 2004
+   split into eight parts. A HERA season spans two calendar years, so take
+   both (e.g. `tle2024.txt.zip` and `tle2025.txt.zip` for 2024-25). The
+   current year isn't there until after it ends: the 2024 and 2025 files
+   appeared in early January of the following year. The files are large
+   (`tle2025.txt.zip` is 1.1 GB, 2.9 GB unzipped), but `tle_archive.py`
+   reads them without unzipping.
+2. The bundles hold plain 2-line TLEs, which carry no names, so also get a
+   satellite catalog that maps NORAD numbers to names: Space-Track's
+   `satcat` class as JSON or CSV (at most once a day, after 17:00 UTC), or
+   [CelesTrak's `satcat.csv`](https://celestrak.org/pub/satcat.csv). Use
+   one newer than the bundle, so that it names every satellite in it.
+3. Extract the constellation:
+
+   ```bash
+   python tle_archive.py --bundles tle2022.txt.zip tle2023.txt.zip \
+       --constellation STARLINK --satcat satcat.csv --archive /path/to/tle_archive
+   export TLE_ARCHIVE=/path/to/tle_archive   # read by every script below
+   ```
+
+   For 2025 this takes about a minute per constellation and bundle. It
+   keeps 7.1 million Starlink TLEs (1.1 GB) and 52 thousand Orbcomm TLEs
+   (8 MB). Bundles can be added one year at a time. A year's bundle also
+   holds TLEs from the year before, mostly its last day; those are merged
+   into the days already archived, and exact duplicates are dropped.
 
 ## Modules
 
 - **`run_pipeline.py`**: end-to-end pipeline for one constellation on one
-  night: fetches TLEs, finds every FOV crossing, locates the busiest moment,
+  night: reads TLEs from the archive, finds every FOV crossing, locates the busiest moment,
   and plots the trajectories around it. See the usage example below.
-- **`fetch_constellation_tles.py`** queries Space-Track for archival TLEs
-  of every satellite in a named constellation, and writes them out in the
-  3-line (name / line1 / line2) format the other scripts expect. With
+- **`tle_archive.py`** builds the local TLE archive from Space-Track's
+  yearly bulk TLE files (see Setup), and reads TLEs back out of it.
+- **`fetch_constellation_tles.py`** reads archival TLEs of every satellite
+  in a named constellation from the TLE archive (`--archive`, or
+  `TLE_ARCHIVE`), and writes them out in the 3-line (name / line1 / line2)
+  format the other scripts expect. With
   `--date`, it writes one file (`--out`) holding each satellite's TLE
   closest to that date, searched within ±3 days of it. With `--season`, it
   writes one file per day of the season into a directory (`--outdir`).
@@ -73,8 +110,9 @@ python run_pipeline.py --day 2022-11-13 --constellation Starlink
 This runs, for the night starting on 2022-11-13 (dusk that day to dawn the
 next):
 
-1. Fetch TLEs for every Starlink satellite: one archival snapshot per
-   satellite, the one closest to that date (`fetch_constellation_tles.py`).
+1. Read TLEs for every Starlink satellite from the TLE archive: one
+   snapshot per satellite, the one closest to that date
+   (`fetch_constellation_tles.py`).
 2. Find every FOV crossing that night (`find_fov_passes.py`).
 3. Find the busiest moment, ie the timestamp with the most satellites
    simultaneously in the beam (`find_busy.py`).
@@ -91,13 +129,13 @@ python run_pipeline.py --season 2022 --constellation Orbcomm
 to 30 April of `YEAR+1` (here 2022-09-01 to 2023-04-30). The steps are the
 same, with three differences:
 
-1. TLEs are fetched once per day in the season to ensure the TLE used to 
-   predict the satellite's trajectory is accurate.
+1. One TLE snapshot per day in the season is read from the archive, so
+   that the TLE used to predict each night's trajectories is accurate.
 2. Instead of the busiest moment, the pipeline finds the busiest night. \
    A night is labelled by the UTC date it starts on.
 3. The trajectory plot covers that whole night, dusk to dawn.
 
-A season run fetches and propagates far more data than a single night, so
+A season run reads and propagates far more data than a single night, so
 it takes much longer. For Orbcomm in 2022, expect a couple hours.
 
 ### Optional flags
@@ -109,6 +147,7 @@ python run_pipeline.py --day 2022-11-13 --constellation Orbcomm \
 
 - `--window-minutes`: width of the trajectory-plot window (default: 10 minutes).
   Can only be used with the `--day` option.
+- `--tle-archive`: the TLE archive to read (default: `TLE_ARCHIVE`).
 - `--top-n`: how many of the busiest moments (`--day`) or nights
   (`--season`) to list in `pipeline_summary.txt` (default: 5).
 - `--limit` caps the number of satellites propagated in the trajectory plot
@@ -125,7 +164,7 @@ the date for `--day` (e.g. `Pipeline_runs/orbcomm_2022-11-13/`) or
 
 | File | Description |
 | --- | --- |
-| `tle/<date>_<constellation>_tles.txt` | Fetched TLEs (step 1). `--day` only. |
+| `tle/<date>_<constellation>_tles.txt` | TLEs from the archive (step 1). `--day` only. |
 | `tle/daily/<date>_<constellation>_tles.txt` | One TLE file per day of the season (step 1). `--season` only. |
 | `fov_passes/<SATNAME>_results.csv` | Per-satellite FOV crossings (step 2). |
 | `fov_passes/Running_details.txt` | Run parameters and resource usage (step 2). |

@@ -10,7 +10,7 @@ find_fov_passes.py, which parses command-line arguments at import time):
     import satellite_positions as sp
 
     jd = 2459897.3   # 2022-11-13 19:12 UTC
-    tles = sp.fetch_tles("STARLINK", jd, cache_dir="tle_cache")  # or sp.read_tles(path)
+    tles = sp.tles_near("/path/to/tle_archive", "STARLINK", jd)  # or sp.read_tles(path)
     pos = sp.satellite_altaz(tles, jd)
     pos.names[pos.alt > 85]    # satellites within 5 deg of zenith
 
@@ -21,8 +21,6 @@ per timestamp as in utils.propagate_in_beam().
 """
 
 import re
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from os import PathLike
@@ -34,8 +32,8 @@ from astropy.coordinates import TEME, ITRS, AltAz, CartesianRepresentation
 from astropy.time import Time
 from sgp4.api import Satrec, SatrecArray
 
-import fetch_constellation_tles as fct
 from parameters import hera_location
+from tle_archive import tles_near  # noqa: F401  (re-exported: sp.tles_near(...))
 from utils import read_tle_file, night_label
 
 
@@ -72,7 +70,7 @@ def read_tles(source, jd=None):
     """Read TLEs from disk, as a list of (name, line1, line2).
 
     source: either a TLE file in the 3-line format (name, line 1, line 2),
-        as written by fetch_constellation_tles.py --date or by fetch_tles();
+        as written by fetch_constellation_tles.py --date;
         or a directory of daily <YYYY-MM-DD>_<constellation>_tles.txt files,
         as written by fetch_constellation_tles.py --season.
     jd: only used, and then required, when `source` is a directory. It
@@ -97,68 +95,6 @@ def read_tles(source, jd=None):
     return read_tle_file(_daily_tle_file(source, night))
 
 
-def fetch_tles(constellation, jd, cache_dir=None, window_days=3.0):
-    """Fetch, from Space-Track, each satellite's TLE with epoch closest to jd.
-
-    Runs the same query and filtering as fetch_constellation_tles.py --date
-    (debris dropped, closest epoch within +/- window_days of jd). Needs a
-    Space-Track account: set SPACETRACK_USER and SPACETRACK_PASS in the
-    environment, or you'll be prompted for them.
-
-    constellation: substring matched against Space-Track's OBJECT_NAME,
-        e.g. "STARLINK" or "ORBCOMM".
-    jd: UTC Julian Date, or an astropy Time. For an array, its median is
-        used.
-    cache_dir: if given, the TLEs are written there as
-        <constellation>_JD<jd>_tles.txt, and later calls with the same
-        constellation and jd read that file instead of querying Space-Track
-        again.
-
-    Returns a list of (name, line1, line2), like read_tles().
-    """
-    t = _as_time(jd)
-    if not t.isscalar:
-        t = Time(np.median(t.jd), format="jd", scale="utc")
-
-    cache_file = None
-    if cache_dir is not None:
-        cache_file = Path(cache_dir) / f"{constellation.lower()}_JD{t.jd:.5f}_tles.txt"
-        if cache_file.exists():
-            return read_tle_file(cache_file)
-
-    start = (t - window_days * units.day).strftime("%Y-%m-%d")
-    end = (t + window_days * units.day).strftime("%Y-%m-%d")
-    opener = fct.make_session()
-    fct.login(opener, *fct.get_credentials())
-    try:
-        records = fct.fetch_gp_history(opener, constellation, start, end)
-    finally:
-        try:
-            opener.open(urllib.request.Request(fct.LOGOUT_URL, headers=fct.HEADERS))
-        except urllib.error.URLError:
-            pass  # not critical if logout fails
-
-    # Space-Track can answer HTTP 200 with an error body instead of data.
-    if not isinstance(records, list) or not all(
-        isinstance(rec, dict) and fct.REQUIRED_GP_FIELDS.issubset(rec) for rec in records
-    ):
-        raise RuntimeError(
-            f"Space-Track's response doesn't look like GP history data: {str(records)[:500]}"
-        )
-    records = [rec for rec in records if not fct.is_debris(rec["OBJECT_NAME"])]
-    if not records:
-        raise RuntimeError(
-            f"No {constellation} TLEs with epochs from {start} to {end}. Check "
-            "the constellation's spelling, or widen window_days."
-        )
-
-    best = fct.closest_per_satellite(records, t.jd)
-    if cache_file is not None:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        fct.write_tle_file(best, cache_file)
-    return [(rec["OBJECT_NAME"].strip(), rec["TLE_LINE1"], rec["TLE_LINE2"]) for rec in best]
-
-
 @dataclass
 class SatellitePositions:
     """Topocentric positions of a set of satellites at one or more times.
@@ -179,7 +115,7 @@ def satellite_altaz(tles, jd, location=hera_location):
     """Alt/az of every satellite in `tles` at `jd`, as seen from `location`.
 
     tles: a list of (name, line1, line2), as returned by read_tles() or
-        fetch_tles(); a {name: (line1, line2)} dict, as returned by
+        tles_near(); a {name: (line1, line2)} dict, as returned by
         phase_to_satellites.satellites_in_time_range(); or a path, which is
         passed to read_tles() along with jd.
     jd: UTC Julian Date(s): a scalar, an array, or an astropy Time.

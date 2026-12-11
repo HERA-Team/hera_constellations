@@ -5,10 +5,10 @@ End-to-end pipeline for a single constellation, over either a single night
 or a full observing season at HERA location. --day and --season are mutually
 exclusive:
 
-    1. Fetch TLEs (fetch_constellation_tles.py). For --day, one archival
-       TLE snapshot per satellite in --constellation, closest to that
-       date. For --season, one TLE snapshot per satellite PER DAY across
-       the whole season.
+    1. Read TLEs from the local TLE archive (fetch_constellation_tles.py).
+       For --day, one archival TLE snapshot per satellite in
+       --constellation, closest to that date. For --season, one TLE
+       snapshot per satellite PER DAY across the whole season.
     2. Find every FOV crossing (find_fov_passes.py --day/--season):
        propagates every satellite and records each night-time timestamp
        it's inside HERA's beam, over the one night or the whole season
@@ -27,8 +27,9 @@ exclusive:
 
 All four scripts (plus this one) live together in find_satellites/.
 
-Requires a free Space-Track.org account for step 1: see
-fetch_constellation_tles.py's docstring. 
+Step 1 needs a local TLE archive, built once from Space-Track's yearly
+bulk TLE files (see tle_archive.py), passed as --tle-archive or set in the
+TLE_ARCHIVE environment variable. Nothing here contacts Space-Track.
 
 Usage:
     python run_pipeline.py --day 2022-11-13 --constellation Starlink
@@ -39,7 +40,7 @@ Usage:
 Outputs, all under --outdir/<constellation>_<label>/ (default outdir:
 Pipeline_runs/ next to this script; <label> is the --day date, or
 "season_<YEAR>" for --season):
-    tle/<label>_<constellation>_tles.txt   - fetched TLEs (step 1), --day only
+    tle/<label>_<constellation>_tles.txt   - TLEs from the archive (step 1), --day only
     tle/daily/<date>_<constellation>_tles.txt,
     tle/daily/_SUCCESS                     - one TLE file per day of the
                                               season (step 1), --season only
@@ -112,7 +113,7 @@ def parse_args():
     window = parser.add_mutually_exclusive_group(required=True)
     window.add_argument(
         "--day", metavar="YYYY-MM-DD",
-        help="Run the pipeline for a single night: the archival TLE fetch "
+        help="Run the pipeline for a single night: the archival TLE lookup "
              "and FOV-pass search center on the night starting on this "
              "date (dusk this day to dawn the next). The busiest MOMENT "
              "that night is found, and a --window-minutes plot centred on "
@@ -123,7 +124,7 @@ def parse_args():
         help="Run the pipeline for a full observing season, Sept 1 of "
              "YEAR to Apr 30 of YEAR+1 (e.g. --season 2022 for "
              "2022-09-01 - 2023-04-30). One TLE snapshot per satellite PER "
-             "DAY is fetched, so every night is propagated with its own "
+             "DAY is used, so every night is propagated with its own "
              "near-epoch TLE instead of one fixed snapshot for the whole "
              "season. Instead of a busiest moment, the busiest single "
              "NIGHT across the whole season is found and plotted in full "
@@ -132,6 +133,11 @@ def parse_args():
     parser.add_argument(
         "--constellation", required=True, type=constellation_type,
         help="'Starlink' or 'Orbcomm' (case-insensitive).",
+    )
+    parser.add_argument(
+        "--tle-archive", default=os.environ.get("TLE_ARCHIVE"),
+        help="Local TLE archive built by tle_archive.py, read in step 1 "
+             "(default: the TLE_ARCHIVE environment variable).",
     )
     parser.add_argument(
         "--window-minutes", type=float, default=10.0,
@@ -143,7 +149,7 @@ def parse_args():
         "--limit", type=int, default=None,
         help="Cap the number of satellites propagated in the busiest-window "
              "plot (step 4 only; step 2 always covers every satellite in "
-             "the fetched TLE file). Default: all satellites.",
+             "the step 1 TLE file). Default: all satellites.",
     )
     parser.add_argument(
         "--top-n", type=int, default=5,
@@ -164,7 +170,11 @@ def parse_args():
              "Useful for Slurm/batch jobs, where in-place redraws just "
              "clutter the log file.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.tle_archive:
+        parser.error("no TLE archive: pass --tle-archive or set TLE_ARCHIVE. "
+                     "See tle_archive.py for how to build one.")
+    return args
 
 
 def run_step(description, cmd):
@@ -211,17 +221,18 @@ def main():
     else:
         daily_tle_dir = tle_dir / "daily"
 
-    # --- Step 1: fetch TLEs -------------------------------------------------
+    # --- Step 1: TLEs from the local archive (never from Space-Track) -------
     if args.day:
         if os.path.exists(tle_file):
-            print("Step 1/4: fetching TLEs from Space-Track")
+            print("Step 1/4: reading TLEs from the TLE archive")
             print(f"{tle_file} already exists! reading from it...")
         else:
             run_step(
-                "Step 1/4: fetching TLEs from Space-Track",
+                "Step 1/4: reading TLEs from the TLE archive",
                 [
                     sys.executable, str(FETCH_TLES),
                     "--constellation", args.constellation.upper(),
+                    "--archive", str(args.tle_archive),
                     "--date", args.day,
                     "--out", str(tle_file),
                 ],
@@ -234,14 +245,15 @@ def main():
         # skip check than looking for specific date files, in case a
         # previous run was interrupted partway through.
         if (daily_tle_dir / "_SUCCESS").exists():
-            print("Step 1/4: fetching TLEs from Space-Track")
+            print("Step 1/4: reading TLEs from the TLE archive")
             print(f"{daily_tle_dir} already has a complete set of daily TLEs; reusing it...")
         else:
             run_step(
-                "Step 1/4: fetching TLEs from Space-Track (one snapshot per day)",
+                "Step 1/4: reading TLEs from the TLE archive (one snapshot per day)",
                 [
                     sys.executable, str(FETCH_TLES),
                     "--constellation", args.constellation.upper(),
+                    "--archive", str(args.tle_archive),
                     "--season", str(args.season),
                     "--outdir", str(daily_tle_dir),
                 ],
